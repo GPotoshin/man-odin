@@ -9,6 +9,7 @@ import "core:unicode/utf8"
 import s "core:text/scanner"
 
 COMMENT_LITS :: " /*\n"
+MAX_JOINED_LEN :: 80 // longer multiline declarations keep their lines
 
 Header_Data :: struct {
   title: string,
@@ -30,7 +31,7 @@ write_header :: proc(w: io.Writer, data: Header_Data) -> io.Error {
   return nil
 }
 
-read_parse_and_write_description_and_declarations :: proc(w: io.Writer, file: $F, collection_name: string) {
+read_parse_and_write_description_and_declarations :: proc(w: io.Writer, file: $F, import_path: string) {
   when F != ^os.File && F != string {
     #panic("`read_parse_and_write_description_and_declarations` only supports `string` or `os.Handle` for `file` parameter")
   }
@@ -50,7 +51,7 @@ read_parse_and_write_description_and_declarations :: proc(w: io.Writer, file: $F
     file_name = file
   }
   init_scanner(&s, data, file_name)
-  parse_and_write_package_description(w, &s, collection_name)
+  parse_and_write_package_description(w, &s, import_path)
   parse_and_write_declarations(w, &s)
 }
 
@@ -81,7 +82,7 @@ Parse_Flag :: enum u32 {
 }
 Parse_Flags :: distinct bit_set[Parse_Flag; u32]
 
-parse_and_write_package_description :: proc(w: io.Writer, h: ^s.Scanner, collection_name: string) {
+parse_and_write_package_description :: proc(w: io.Writer, h: ^s.Scanner, import_path: string) {
   werr: io.Error
   package_comment: string
   package_name: string
@@ -91,8 +92,12 @@ parse_and_write_package_description :: proc(w: io.Writer, h: ^s.Scanner, collect
     if tok == s.Comment {
       text := s.token_text(h)
       package_comment = strings.trim(text, COMMENT_LITS)
-      tok =  s.scan(h)
+      if end := strings.index_byte(package_comment, '\n'); end != -1 {
+        package_comment = package_comment[:end]
+      }
     }
+    // skipping other comments and file tags
+    for tok != s.EOF && s.token_text(h) != "package" do tok = s.scan(h)
     if s.token_text(h) == "package" {
       tok = s.scan(h)
       package_name = s.token_text(h)
@@ -108,11 +113,7 @@ parse_and_write_package_description :: proc(w: io.Writer, h: ^s.Scanner, collect
 
   if package_name != "" {
     if _, werr = io.write_string(w, "\n\n.SH SYNOPSIS\n.B import \\&\""); werr != nil do return
-    if collection_name != "" {
-      if _, werr = io.write_string(w, collection_name); werr != nil do return
-      if _, werr = io.write_string(w, ":"); werr != nil do return
-    }
-    if _, werr = io.write_string(w, package_name); werr != nil do return
+    if _, werr = io.write_string(w, import_path if import_path != "" else package_name); werr != nil do return
   }
   if _, werr = io.write_string(w, "\"\n\n.SH DECLARATIONS\n\n"); werr != nil do return
 }
@@ -120,13 +121,13 @@ parse_and_write_package_description :: proc(w: io.Writer, h: ^s.Scanner, collect
 parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
   werr: io.Error
 
-  {
-    tok := s.scan(h)
-    for {
-      if tok != '#' do break
-      if s.scan(h) != '+' do break
-      if s.scan(h) != s.Ident do break
-      if s.token_text(h) == "private" do return
+  { // looking for `#+private` on a copy, so that no token is lost
+    tags := h^
+    for tok := s.scan(&tags); tok != s.EOF && s.token_text(&tags) != "package"; tok = s.scan(&tags) {
+      if tok != '#' || s.peek(&tags) != '+' do continue
+      s.scan(&tags)
+      s.scan(&tags)
+      if s.token_text(&tags) == "private" do return
     }
   }
 
@@ -178,6 +179,7 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
 
   parsing_stage := 0
   scope_level := 0
+  paren_level := 0
 
   // START :: 0
   // END :: START + 5
@@ -195,6 +197,8 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
     switch t.tok {
     case '{': scope_level += 1
     case '}': scope_level -= 1
+    case '(': paren_level += 1
+    case ')': paren_level = max(paren_level-1, 0) // sources may have a stray one
     }
 
     SEARCHING_DECL ::  0
@@ -204,16 +208,18 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
     switch parsing_stage {
     case SEARCHING_DECL:
       // if i >= START && i < END do fmt.println("SEARCHING_DECL")
-      if t.tok == ':' && rb_peek(&rb, -1).tok == ':' && scope_level == 0 {
-        if (rb_token_is(&rb, -4, '@') && rb_text_is(&rb, -3, "private")) ||
-           (rb_token_is(&rb, -6, '@') && rb_text_is(&rb, -4, "private")) {
-          continue
+      // matches constants `a ::` as well as variables `a: T` and `a :=`
+      if t.tok == ':' && rb_token_is(&rb, -1, s.Ident) && scope_level == 0 && paren_level == 0 {
+        if (rb_token_is(&rb, -3, '@') && rb_text_is(&rb, -2, "private")) ||
+           (rb_token_is(&rb, -5, '@') && rb_text_is(&rb, -3, "private")) ||
+           (rb_token_is(&rb, -7, '@') && rb_text_is(&rb, -5, "private")) { // e.g. @(private="file")
+          break
         }
 
-        old_t := rb_peek(&rb, -2)
+        old_t := rb_peek(&rb, -1)
         beg_decl = old_t.pos
 
-        if old_t := rb_peek(&rb, -3); old_t.tok == s.Comment {
+        if old_t := rb_peek(&rb, -2); old_t.tok == s.Comment {
           comment = old_t.text
           flags |= {.Writting_Comm}
         }
@@ -221,6 +227,7 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
       }
     case SCANNING_KEYW:
       // if i >= START && i < END do fmt.println("SCANNING_KEYW")
+      if t.tok == ':' do break // second colon of `::`
       switch t.text {
         case "proc": decl_kind = .Proc
         case "struct": decl_kind = .Struct
@@ -231,9 +238,10 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
       if decl_kind != .Regular {
         parsing_stage = CHECKING_BODY
       } else {
-        if t.end < len(h.src) && h.src[t.end] == '\n' {
+        if is_line_end(h.src, t.end) {
           werr = write_decl(w, string(h.src[beg_decl:t.end]), comment, flags)
           if werr != nil do return
+          flags = {}
           parsing_stage = SEARCHING_DECL
           continue
         }
@@ -257,10 +265,9 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
           if old_t := rb_peek(&rb, -1); old_t.tok == ',' {
             raw_data(h.src)[old_t.pos] = ' '
           }
-          replace_char(decl_str, '\t', ' ')
         }
       } else {
-        if t.end < len(h.src) && h.src[t.end] == '\n' {
+        if paren_level == 0 && is_line_end(h.src, t.end) {
           // if i >= START && i < END do fmt.println("scanning til end of line")
           if t.tok == '{' {
             decl_str = string(h.src[beg_decl:t.pos])
@@ -285,17 +292,26 @@ parse_and_write_declarations :: proc(w: io.Writer, h: ^s.Scanner) {
 }
 
 write_decl :: proc(w: io.Writer, decl_str: string, comment: string, flags: Parse_Flags) -> io.Error {
-  _ = io.write_string(w, ".B \\&") or_return
-  _ = write_without(w, decl_str, "\n") or_return
+  // joining lines would break `//` comments and make long declarations unreadable
+  multiline := strings.contains_rune(decl_str, '\n') &&
+               (len(decl_str) > MAX_JOINED_LEN || strings.contains(decl_str, "//"))
+  if multiline {
+    _ = io.write_string(w, ".nf\n\\fB\\&") or_return
+    write_roff(w, decl_str, true) or_return
+    _ = io.write_string(w, "\\fR\n.fi") or_return
+  } else {
+    _ = io.write_string(w, ".B \\&") or_return
+    write_roff(w, decl_str) or_return
+  }
   if .Writting_Comm in flags {
     trimmed := strings.trim(comment, COMMENT_LITS)
     c_end := strings.index_byte(trimmed, '\n')
 
-    _ = io.write_string(w, "\n.sp -1\n.IP\n") or_return
+    _ = io.write_string(w, "\n.sp -1\n.IP\n\\&") or_return
     if c_end != -1 {
-      _ = io.write_string(w, trimmed[:c_end]) or_return
+      write_roff(w, trimmed[:c_end]) or_return
     } else {
-      _ = io.write_string(w, trimmed) or_return
+      write_roff(w, trimmed) or_return
     }
     _ = io.write_string(w, "\n.PP\n") or_return
   } else {
@@ -305,11 +321,29 @@ write_decl :: proc(w: io.Writer, decl_str: string, comment: string, flags: Parse
 }
 
 @private
-replace_char :: proc(s: string, old: byte, new: byte) {
-  b := transmute([]byte)(s)
-  for i := 0; i < len(b); i += 1 {
-    if b[i] == old do b[i] = new
+is_line_end :: proc(src: string, pos: int) -> bool {
+  rest := strings.trim_left(src[pos:], " \t\r")
+  return len(rest) > 0 && rest[0] == '\n'
+}
+
+@private
+write_roff :: proc(w: io.Writer, s: string, keep_lines := false) -> io.Error {
+  start := 0
+  for i := 0; i < len(s); i += 1 {
+    escaped: string
+    switch s[i] {
+    case '\\': escaped = "\\e"
+    case '"':  escaped = "\\(dq"
+    case '\t': escaped = "    " if keep_lines else " "
+    case '\n': escaped = "\n\\&" if keep_lines else " "
+    case: continue
+    }
+    _ = io.write_string(w, s[start:i]) or_return
+    _ = io.write_string(w, escaped) or_return
+    start = i+1
   }
+  _ = io.write_string(w, s[start:]) or_return
+  return nil
 }
 
 @private

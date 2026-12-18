@@ -1,4 +1,4 @@
-#MAN-ODIN
+# MAN-ODIN
 
 `Manual Page` generator for odin code from comments.
 
@@ -56,11 +56,7 @@ While a more ambitious goal would be the generation of a complete offline
 documentation, not only of the standard library, that currently remains out of
 the scope for this project.
 
+## Tests
+`odin test test`
+
 ## TODO
-* core:os process_exec :: proc(    desc: Process_Desc,
-* string "" literals
-* test cases coverege
-+ write how to import the package for base:runtime
-+ stdin in os and as a separate manpage
-+ include synapsys for odin_os
-+ no trimming of newline if there are comments in the declaration
